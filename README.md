@@ -1,0 +1,90 @@
+# NoiseCut
+
+AI noise removal for Windows, for your **microphone** and for **incoming audio** (what other people send you on calls).
+It uses DeepFilterNet3 (48 kHz, streaming) through ONNX Runtime, and routes audio through VB-Audio virtual cables.
+
+## How the routing works
+
+```
+Microphone route
+  Real mic ──► NoiseCut (AI) ──► "CABLE Input"      Apps record from "CABLE Output"
+
+Incoming route
+  Apps play to "CABLE-A Input" ──► "CABLE-A Output" ──► NoiseCut (AI) ──► Your speakers/headset
+```
+
+## Setup
+
+1. Install **VB-Audio Virtual Cable** from https://vb-audio.com/Cable/ (for the mic route).
+2. For incoming audio, also install **VB-Cable A+B** from the same page. It's donationware and adds a second and third cable.
+3. Reboot if the installer asks you to.
+4. Run NoiseCut and click **Refresh devices**. It picks sensible defaults:
+   - Microphone: your default mic → `CABLE Input`
+   - Incoming: `CABLE-A Output` → your default speakers
+5. Turn each route **ON**.
+6. In Discord, Zoom or Teams, set:
+   - **Microphone / input** = `CABLE Output (VB-Audio Virtual Cable)`
+   - **Speaker / output** = `CABLE-A Input (VB-Audio Cable A)`
+
+   To clean *all* system audio instead, make `CABLE-A Input` your Windows default playback device.
+   You can also send only some apps there from *Settings → System → Sound → Volume mixer*.
+
+Closing the window keeps NoiseCut in the system tray. Settings are saved to `%AppData%\NoiseCut\settings.json`.
+Run `NoiseCut.exe --minimized` to start straight to the tray.
+
+### Controls
+- **AI noise removal**: bypasses the model. The routing and latency stay the same.
+- **Strength**: 100% = unlimited suppression. Lower values cap the reduction (6–60 dB), which can sound more natural.
+- **Volume**: output gain, −12 to +12 dB.
+
+## Build
+
+Requires the .NET 10 SDK (x64).
+
+```bash
+dotnet build src/NoiseCut -c Release
+```
+
+The model is at `src/NoiseCut/Models/denoiser_model.onnx` and is copied next to the exe on build.
+It's a streaming DeepFilterNet3 export from the grazder/DeepFilterNet `torchDF` path, mirrored at
+huggingface.co/kimtos-labs/denoiser-dfn3. It's MIT/Apache-2.0 licensed.
+SHA-256 `fe5eb64fa2e4154c83f8e4935e82871c850c154387ee892e0ab65fe179e7d8c9`.
+
+## Offline bench
+
+`tools/NoiseCut.Bench` runs the denoiser and the full resampling/buffer chain on a synthetic noisy clip. It needs no audio devices.
+
+```bash
+dotnet run --project tools/NoiseCut.Bench -c Release
+```
+
+Results on this machine: 0.21 real-time factor (≈21% of one core per stream), 42 dB noise reduction, voice level kept within 0.7 dB,
+and about 60 ms total route latency (30 ms model + 20 ms jitter buffer + resampling).
+
+## Live mic test
+
+`tools/NoiseCut.LiveTest` runs the real mic route for 15 s: default mic → NoiseCut → `CABLE Input`. It records the raw mic and `CABLE Output` side by side. The AI is on for the first 10 s, then bypassed. Nothing plays on your speakers. Talk or type during the run to hear the difference.
+
+```bash
+dotnet run --project tools/NoiseCut.LiveTest -c Release -- C:\Temp\noisecut-test 15
+```
+
+First run here, in a quiet room with no speech: 0 underruns/overruns, about 24% of one core, noise floor −72 → −121 dBFS with the AI on, and identical levels in bypass.
+The measured mic → `CABLE Output` latency was about 220 ms. Roughly 60 ms of that is NoiseCut; most of the rest is VB-Cable's own buffer, which you can lower in the VB-Cable control panel (*Max Latency*).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/NoiseCut/Audio/DeepFilterDenoiser.cs` | ONNX Runtime wrapper. 480-sample frames, flat recurrent state, attenuation limit |
+| `src/NoiseCut/Audio/AudioPipeline.cs` | WASAPI capture → mono → 48 kHz → denoise → device rate/channels → WASAPI render |
+| `src/NoiseCut/Audio/SampleProviders.cs` | Down/upmix, jitter buffer with drift control, denoise provider with meters |
+| `src/NoiseCut/Audio/DeviceCatalog.cs` | Endpoint listing and VB-Cable detection |
+| `src/NoiseCut/RouteCard.xaml(.cs)` | One route's UI (devices, toggle, strength, volume, meters) |
+| `src/NoiseCut/MainWindow.xaml(.cs)` | Two routes, setup banner, tray icon |
+
+## Known limits / next steps
+- Incoming audio is downmixed to mono before denoising, since the model is mono. Stereo music loses its width.
+- `WasapiCapture`/`WasapiOut` are NAudio's legacy classes. Moving to `WasapiRecorder`/`WasapiPlayer` could cut a few ms of latency.
+- Devices that are unplugged while a route is running stop that route. You have to turn it back on.
+- A custom virtual audio driver could replace VB-Cable later. The pipeline only needs an endpoint ID.

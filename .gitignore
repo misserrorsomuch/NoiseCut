@@ -1,0 +1,22 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+artifacts/
+publish/
+
+# IDE / user files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Logs and test output
+*.log
+TestResults/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Local secrets
+.env
