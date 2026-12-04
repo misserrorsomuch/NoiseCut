@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:NoiseCut"
         Title="NoiseCut" Width="520" SizeToContent="Height" ResizeMode="CanMinimize"
-        Background="{StaticResource Bg}" WindowStartupLocation="CenterScreen">
+        Background="{StaticResource Bg}" Foreground="{StaticResource Text}" WindowStartupLocation="CenterScreen">
     <StackPanel Margin="20">
         <Grid>
             <StackPanel>
