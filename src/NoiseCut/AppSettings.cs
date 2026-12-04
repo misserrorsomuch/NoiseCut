@@ -11,6 +11,8 @@ public sealed class RouteSettings
     /// <summary>Suppression strength 0..100. 100 = unlimited attenuation.</summary>
     public double Strength { get; set; } = 100;
     public double GainDb { get; set; }
+    /// <summary>Run the AI model on the GPU (DirectML). Experimental; falls back to the CPU.</summary>
+    public bool UseGpu { get; set; }
 }
 
 public sealed class AppSettings

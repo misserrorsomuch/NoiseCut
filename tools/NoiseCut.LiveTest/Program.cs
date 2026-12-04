@@ -2,10 +2,12 @@ using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using NoiseCut.Audio;
 
-// Usage: NoiseCut.LiveTest <outDir> [seconds]
+// Usage: NoiseCut.LiveTest <outDir> [seconds] [--gpu]
 // Mic route on real devices: default comms mic -> NoiseCut -> "CABLE Input".
 // Records the raw mic and "CABLE Output" at the same time, then compares noise floors.
 // First ~2/3 of the run has AI on, the rest is bypass (route check: levels should match).
+bool useGpu = args.Contains("--gpu");
+args = args.Where(a => a != "--gpu").ToArray();
 string outDir = args.Length > 0 ? args[0] : AppContext.BaseDirectory;
 double total = args.Length > 1 ? double.Parse(args[1]) : 15;
 double switchAt = total * 2 / 3;
@@ -26,14 +28,14 @@ string rawPath = Path.Combine(outDir, "live_mic_raw.wav");
 string cleanPath = Path.Combine(outDir, "live_cable_output.wav");
 using (var rawRec = StartRecorder(cat.Get(mic.Id)!, rawPath, out var rawW))
 using (var cabRec = StartRecorder(cat.Get(cableOut.Id)!, cleanPath, out var cabW))
-using (var pipe = new AudioPipeline("Mic"))
+using (var pipe = new AudioPipeline("Mic") { UseGpu = useGpu })
 {
     Console.WriteLine($"Mic format: {rawRec.WaveFormat}; cable capture format: {cabRec.WaveFormat}");
     string? fault = null;
     pipe.Faulted += m => fault = m;
     var model = Path.Combine(AppContext.BaseDirectory, "Models", "denoiser_model.onnx");
     pipe.Start(cat.Get(mic.Id)!, cat.Get(cableIn.Id)!, model);
-    Console.WriteLine($"Pipeline running (model loaded: {pipe.HasModel}). AI ON for {switchAt:0}s, then bypass.");
+    Console.WriteLine($"Pipeline running (model loaded: {pipe.HasModel}, on {pipe.DeviceName}{(pipe.GpuError != null ? $", GPU failed: {pipe.GpuError}" : "")}). AI ON for {switchAt:0}s, then bypass.");
 
     var sw = System.Diagnostics.Stopwatch.StartNew();
     double nextReport = 1;

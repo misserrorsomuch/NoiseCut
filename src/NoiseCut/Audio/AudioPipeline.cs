@@ -52,6 +52,15 @@ public sealed class AudioPipeline : IDisposable
 
     public bool HasModel => _denoise?.HasModel ?? false;
 
+    /// <summary>Run the model on the GPU (DirectML). Takes effect at the next Start.</summary>
+    public bool UseGpu { get; set; }
+
+    /// <summary>"GPU (DirectML)" or "CPU" while running with a model; null otherwise.</summary>
+    public string? DeviceName => _denoiser?.DeviceName;
+
+    /// <summary>Why the GPU was requested but the CPU is in use; null otherwise.</summary>
+    public string? GpuError => _denoiser?.GpuError;
+
     public (float input, float output) TakePeaks() => _denoise?.TakePeaks() ?? (0, 0);
     public double TakeLoad() => _denoise?.TakeLoad() ?? 0;
     public TimeSpan Buffered => _buffer?.Buffered ?? TimeSpan.Zero;
@@ -67,7 +76,7 @@ public sealed class AudioPipeline : IDisposable
         try
         {
             if (modelPath is not null && File.Exists(modelPath))
-                _denoiser = new DeepFilterDenoiser(modelPath) { AttenuationLimitDb = _attenLimitDb };
+                _denoiser = new DeepFilterDenoiser(modelPath, UseGpu) { AttenuationLimitDb = _attenLimitDb };
 
             // Capture: event-driven shared mode, 10 ms buffers.
             _capture = new WasapiCapture(captureDevice, true, 10);

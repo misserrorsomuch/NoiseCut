@@ -30,6 +30,8 @@
 
             <CheckBox x:Name="DenoiseBox" Content="AI noise removal" Margin="0,14,0,0" IsChecked="True"
                       Checked="Denoise_Changed" Unchecked="Denoise_Changed"/>
+            <CheckBox x:Name="GpuBox" Content="Run AI on GPU (DirectML, experimental)" Margin="0,8,0,0"
+                      Checked="Gpu_Changed" Unchecked="Gpu_Changed"/>
 
             <Grid Margin="0,10,0,0">
                 <Grid.ColumnDefinitions>

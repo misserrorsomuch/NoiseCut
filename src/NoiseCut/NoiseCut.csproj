@@ -24,7 +24,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
+    <!-- DirectML build: CPU + GPU (any DirectX 12 GPU). Its last release is 1.24.x; DirectML is in maintenance mode. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
     <PackageReference Include="NAudio" Version="3.3.0" />
   </ItemGroup>
 

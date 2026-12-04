@@ -39,6 +39,8 @@ public partial class RouteCard : UserControl
         _loading = true;
         RefreshDevices(defaults);
         DenoiseBox.IsChecked = settings.Denoise;
+        GpuBox.IsChecked = settings.UseGpu;
+        _pipeline.UseGpu = settings.UseGpu;
         StrengthSlider.Value = settings.Strength;
         GainSlider.Value = settings.GainDb;
         ApplyParams();
@@ -123,6 +125,15 @@ public partial class RouteCard : UserControl
         SettingsChanged?.Invoke();
     }
 
+    private void Gpu_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        _settings.UseGpu = GpuBox.IsChecked == true;
+        _pipeline.UseGpu = _settings.UseGpu;
+        if (_pipeline.IsRunning) StartPipeline(); // the model session is created at start
+        SettingsChanged?.Invoke();
+    }
+
     private void Strength_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         StrengthText.Text = $"{StrengthSlider.Value:0}%";
@@ -168,7 +179,9 @@ public partial class RouteCard : UserControl
         {
             _loadTicks = 0;
             double load = _pipeline.TakeLoad();
-            string model = _pipeline.HasModel ? $"AI load {load * 100:0}% of one core" : "No AI model found, passing audio through";
+            string model = !_pipeline.HasModel ? "No AI model found, passing audio through"
+                : _pipeline.GpuError != null ? $"GPU unavailable, using CPU ({_pipeline.GpuError}) · AI time {load * 100:0}% of real time"
+                : $"AI on {_pipeline.DeviceName} · AI time {load * 100:0}% of real time";
             StatusText.Text = $"Running · {model} · buffer {_pipeline.Buffered.TotalMilliseconds:0} ms";
         }
     }

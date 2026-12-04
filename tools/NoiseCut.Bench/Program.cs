@@ -3,14 +3,14 @@ using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 using NoiseCut.Audio;
 
-// Usage: NoiseCut.Bench [outDir]
+// Usage: NoiseCut.Bench [outDir] [--gpu]
 // Builds a synthetic "voice + noise" clip, runs it through the denoiser, and reports
 // real-time factor, noise reduction in the gaps, and how much of the voiced signal survives.
+// It first compares CPU and GPU (DirectML) speed and output; --gpu runs the rest of the bench on the GPU.
+bool useGpu = args.Contains("--gpu");
+args = args.Where(a => a != "--gpu").ToArray();
 string outDir = args.Length > 0 ? args[0] : AppContext.BaseDirectory;
 string model = Path.Combine(AppContext.BaseDirectory, "Models", "denoiser_model.onnx");
-
-using var dn = new DeepFilterDenoiser(model);
-Console.WriteLine($"Model loaded. State length: {dn.StateLength}");
 
 const int sr = DeepFilterDenoiser.SampleRate;
 const int seconds = 10;
@@ -44,6 +44,19 @@ for (int i = 0; i < n; i++)
     noisy[i] = clean[i] + (float)(0.05 * w + 0.4 * lp + hum);
 }
 
+// 0) CPU vs GPU: per-frame timing (worst frames matter for real-time audio) and output match.
+var cpuRun = TimeDevice(false, noisy);
+var gpuRun = TimeDevice(true, noisy);
+if (gpuRun.output != null && cpuRun.output != null)
+{
+    double maxDiff = 0;
+    for (int i = 0; i < n; i++) maxDiff = Math.Max(maxDiff, Math.Abs(cpuRun.output[i] - gpuRun.output[i]));
+    Console.WriteLine($"GPU vs CPU output: max sample difference {maxDiff:0.0000} ({Db(maxDiff):0.0} dBFS)");
+}
+
+using var dn = new DeepFilterDenoiser(model, useGpu);
+Console.WriteLine($"Model loaded on {dn.DeviceName}{(dn.GpuError != null ? $" (GPU failed: {dn.GpuError})" : "")}. State length: {dn.StateLength}");
+
 // 1) Raw model, frame by frame.
 var outp = new float[n];
 var sw = Stopwatch.StartNew();
@@ -51,7 +64,7 @@ for (int i = 0; i + DeepFilterDenoiser.FrameSize <= n; i += DeepFilterDenoiser.F
     dn.Process(noisy.AsSpan(i, DeepFilterDenoiser.FrameSize), outp.AsSpan(i, DeepFilterDenoiser.FrameSize));
 sw.Stop();
 double rtf = sw.Elapsed.TotalSeconds / seconds;
-Console.WriteLine($"Processed {seconds}s in {sw.Elapsed.TotalMilliseconds:0} ms -> real-time factor {rtf:0.000} ({rtf * 100:0.0}% of one core)");
+Console.WriteLine($"Processed {seconds}s in {sw.Elapsed.TotalMilliseconds:0} ms -> real-time factor {rtf:0.000} on {dn.DeviceName}");
 
 // The model has some algorithmic delay; find it by cross-correlating output with clean speech.
 int delay = BestLag(clean, outp, 0, 2400);
@@ -118,6 +131,35 @@ Console.WriteLine($"Wrote bench_noisy.wav and bench_denoised.wav to {outDir}");
 
 bool IsOn(int i) => i < n && ((double)i / sr % 1.0) < 0.5;
 bool Inner(int i) { double p = (double)i / sr % 1.0; return p > 0.6 && p < 0.95 && i > sr; }
+
+(float[]? output, double rtf) TimeDevice(bool gpu, float[] input)
+{
+    using var d = new DeepFilterDenoiser(model, gpu);
+    if (gpu && !d.OnGpu)
+    {
+        Console.WriteLine($"GPU (DirectML): unavailable: {d.GpuError}");
+        return (null, 0);
+    }
+    const int fs = DeepFilterDenoiser.FrameSize;
+    var o = new float[input.Length];
+    for (int w = 0; w < 50; w++) d.Process(input.AsSpan(0, fs), o.AsSpan(0, fs)); // warm-up
+    d.Reset();
+    var frameMs = new List<double>();
+    var total = Stopwatch.StartNew();
+    for (int i = 0; i + fs <= input.Length; i += fs)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        d.Process(input.AsSpan(i, fs), o.AsSpan(i, fs));
+        frameMs.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
+    }
+    total.Stop();
+    frameMs.Sort();
+    double r = total.Elapsed.TotalSeconds / ((double)input.Length / DeepFilterDenoiser.SampleRate);
+    double P(double q) => frameMs[Math.Min(frameMs.Count - 1, (int)(q * frameMs.Count))];
+    int late = frameMs.Count(x => x > 10.0);
+    Console.WriteLine($"{d.DeviceName,-15}: real-time factor {r:0.000}, per 10 ms frame median {P(0.5):0.00} ms, p99 {P(0.99):0.00} ms, max {frameMs[^1]:0.00} ms, frames over 10 ms: {late}");
+    return (o, r);
+}
 
 static double Rms(float[] x, Func<int, bool> sel, int lag)
 {
