@@ -50,8 +50,9 @@ SHA-256 `fe5eb64fa2e4154c83f8e4935e82871c850c154387ee892e0ab65fe179e7d8c9`.
 dotnet run --project tools/NoiseCut.Bench -c Release
 ```
 
-Results on this machine: 0.21 real-time factor (≈21% of one core per stream), 42 dB noise reduction, voice level kept within 0.7 dB,
-and about 60 ms total route latency (30 ms model + 20 ms jitter buffer + resampling).
+Results on this machine: 0.18 real-time factor (≈18% of one core per stream), 42 dB noise reduction, voice level kept within 0.7 dB,
+and about 50 ms chain latency at 44.1 kHz (30 ms model + 10 ms starting jitter margin + resampling/framing). The bench is too short
+for the jitter margin to relax; on real devices it settles lower (see below).
 
 ## Live mic test
 
@@ -62,20 +63,24 @@ dotnet run --project tools/NoiseCut.LiveTest -c Release -- C:\Temp\noisecut-test
 ```
 
 First run here, in a quiet room with no speech: 0 underruns/overruns, about 24% of one core, noise floor −72 → −121 dBFS with the AI on, and identical levels in bypass.
-The measured mic → `CABLE Output` latency was about 220 ms. Roughly 60 ms of that is NoiseCut; most of the rest is VB-Cable's own buffer, which you can lower in the VB-Cable control panel (*Max Latency*).
+The measured mic → `CABLE Output` latency was about 220 ms. Roughly 60 ms of that was NoiseCut; most of the rest is VB-Cable's own buffer, which you can lower in the VB-Cable control panel (*Max Latency*).
+
+After the low-latency rework (70 s run, mic → `CABLE Input`): both ends got IAudioClient3 low-latency mode (capture 10 ms,
+render 2 ms instead of 20 ms), 0 underruns, and the jitter margin relaxed from 10 ms to its 4 ms floor. The buffer averaged
+about 10 ms instead of 20–80 ms. NoiseCut's share of the route is now roughly 30 ms model + 4–14 ms jitter buffer + 2 ms render.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `src/NoiseCut/Audio/DeepFilterDenoiser.cs` | ONNX Runtime wrapper. 480-sample frames, flat recurrent state, attenuation limit |
-| `src/NoiseCut/Audio/AudioPipeline.cs` | WASAPI capture → mono → 48 kHz → denoise → device rate/channels → WASAPI render |
-| `src/NoiseCut/Audio/SampleProviders.cs` | Down/upmix, jitter buffer with drift control, denoise provider with meters |
+| `src/NoiseCut/Audio/AudioPipeline.cs` | Low-latency WASAPI capture/render (IAudioClient3, MMCSS "Pro Audio") around a `MicChain` |
+| `src/NoiseCut/Audio/SampleProviders.cs` | `MicChain` (capture thread: mono → 48 kHz → denoise; render thread: buffer → device rate/channels), adaptive jitter buffer, down/upmix |
 | `src/NoiseCut/Audio/DeviceCatalog.cs` | Endpoint listing and VB-Cable detection |
 | `src/NoiseCut/RouteCard.xaml(.cs)` | One route's UI (devices, toggle, strength, volume, meters) |
 | `src/NoiseCut/MainWindow.xaml(.cs)` | Microphone route, setup banner, tray icon |
 
 ## Known limits / next steps
-- `WasapiCapture`/`WasapiOut` are NAudio's legacy classes. Moving to `WasapiRecorder`/`WasapiPlayer` could cut a few ms of latency.
+- The model's own 30 ms delay (DeepFilterNet3 lookahead + STFT) is now most of NoiseCut's latency. Cutting it needs a different model export.
 - Devices that are unplugged while a route is running stop that route. You have to turn it back on.
 - A custom virtual audio driver could replace VB-Cable later. The pipeline only needs an endpoint ID.

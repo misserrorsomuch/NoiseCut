@@ -4,23 +4,25 @@ using NAudio.Wave.SampleProviders;
 
 namespace NoiseCut.Audio;
 
-// WasapiCapture/WasapiOut are marked obsolete in NAudio 3 in favour of the builder APIs,
-// but they're stable and fully supported. Migrating is a later latency optimisation.
-#pragma warning disable CS0618
-
 /// <summary>
 /// One capture device -> AI denoise -> one render device.
 ///   Mic route:      real microphone  -> NoiseCut -> "CABLE Input"   (apps record from "CABLE Output")
 ///   (An incoming route, "CABLE-A Output" -> NoiseCut -> speakers, used to exist and is disabled.)
-/// The render device's clock drives processing; a drift-compensated buffer sits between the two.
+/// Audio is denoised on the capture thread as it arrives; an adaptive jitter buffer hands it to
+/// the render device, which runs on its own clock.
+/// Both ends ask for IAudioClient3 low-latency shared mode (falling back to standard shared mode
+/// when a device doesn't offer it) and run on "Pro Audio" MMCSS threads.
 /// </summary>
 public sealed class AudioPipeline : IDisposable
 {
-    private WasapiCapture? _capture;
-    private WasapiOut? _output;
-    private DriftCompensatedBuffer? _buffer;
+    // Standard-mode buffer sizes, used only when the low-latency path isn't available.
+    private const int FallbackCaptureMs = 10;
+    private const int FallbackRenderMs = 20;
+
+    private WasapiRecorder? _capture;
+    private WasapiPlayer? _output;
     private DeepFilterDenoiser? _denoiser;
-    private DenoiseSampleProvider? _denoise;
+    private MicChain? _chain;
     private bool _enabled = true;
     private float _attenLimitDb;
     private float _gain = 1f;
@@ -34,7 +36,7 @@ public sealed class AudioPipeline : IDisposable
     public bool DenoiseEnabled
     {
         get => _enabled;
-        set { _enabled = value; if (_denoise != null) _denoise.Enabled = value; }
+        set { _enabled = value; if (_chain != null) _chain.Enabled = value; }
     }
 
     /// <summary>0 = unlimited suppression; e.g. 12 keeps at most 12 dB of reduction (more natural).</summary>
@@ -47,16 +49,19 @@ public sealed class AudioPipeline : IDisposable
     public float Gain
     {
         get => _gain;
-        set { _gain = value; if (_denoise != null) _denoise.Gain = value; }
+        set { _gain = value; if (_chain != null) _chain.Gain = value; }
     }
 
-    public bool HasModel => _denoise?.HasModel ?? false;
+    public bool HasModel => _chain?.HasModel ?? false;
 
-    public (float input, float output) TakePeaks() => _denoise?.TakePeaks() ?? (0, 0);
-    public double TakeLoad() => _denoise?.TakeLoad() ?? 0;
-    public TimeSpan Buffered => _buffer?.Buffered ?? TimeSpan.Zero;
-    public int Underruns => _buffer?.Underruns ?? 0;
-    public int Overruns => _buffer?.Overruns ?? 0;
+    public (float input, float output) TakePeaks() => _chain?.TakePeaks() ?? (0, 0);
+    public double TakeLoad() => _chain?.TakeLoad() ?? 0;
+    public TimeSpan Buffered => _chain?.Buffer.Buffered ?? TimeSpan.Zero;
+    public int Underruns => _chain?.Buffer.Underruns ?? 0;
+    public int Overruns => _chain?.Buffer.Overruns ?? 0;
+
+    /// <summary>Device buffer sizes actually granted, and whether low-latency mode engaged on each end.</summary>
+    public string DeviceLatencyInfo { get; private set; } = "";
 
     public void Start(MMDevice captureDevice, MMDevice renderDevice, string? modelPath)
     {
@@ -69,33 +74,45 @@ public sealed class AudioPipeline : IDisposable
             if (modelPath is not null && File.Exists(modelPath))
                 _denoiser = new DeepFilterDenoiser(modelPath) { AttenuationLimitDb = _attenLimitDb };
 
-            // Capture: event-driven shared mode, 10 ms buffers.
-            _capture = new WasapiCapture(captureDevice, true, 10);
-            var capFormat = _capture.WaveFormat;
-            _buffer = new DriftCompensatedBuffer(capFormat, TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(80));
-            _capture.DataAvailable += (_, e) => _buffer.Add(e.BufferSpan[..e.BytesRecorded]);
-            _capture.RecordingStopped += (_, e) => { if (e.Exception != null) OnFault(e.Exception); };
-
-            // Chain: capture format -> float -> mono -> 48k -> denoise -> render rate -> render channels.
-            ISampleProvider chain = _buffer.ToSampleProvider();
-            chain = new DownmixToMono(chain);
-            if (chain.WaveFormat.SampleRate != DeepFilterDenoiser.SampleRate)
-                chain = new WdlResamplingSampleProvider(chain, DeepFilterDenoiser.SampleRate);
-            _denoise = new DenoiseSampleProvider(chain, _denoiser) { Enabled = _enabled, Gain = _gain };
-            chain = _denoise;
+            // Capture: event-driven shared mode at the device mix format (required for low latency).
+            _capture = new WasapiRecorderBuilder()
+                .WithDevice(captureDevice)
+                .WithSharedMode()
+                .WithEventSync()
+                .WithBufferLength(FallbackCaptureMs)
+                .WithLowLatency()
+                .WithMmcssThreadPriority("Pro Audio")
+                .Build();
 
             WaveFormat mix;
             using (var client = renderDevice.CreateAudioClient()) mix = client.MixFormat;
-            if (mix.SampleRate != DeepFilterDenoiser.SampleRate)
-                chain = new WdlResamplingSampleProvider(chain, mix.SampleRate);
-            chain = new UpmixFromMono(chain, mix.Channels);
 
-            _output = new WasapiOut(renderDevice, AudioClientShareMode.Shared, true, 20);
+            // Denoising happens on the capture thread as packets arrive; the render callback only
+            // drains the jitter buffer, resamples and upmixes.
+            var chain = _chain = new MicChain(_capture.WaveFormat, mix.SampleRate, mix.Channels, _denoiser,
+                TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(40))
+            { Enabled = _enabled, Gain = _gain };
+            _capture.DataAvailable += (data, flags, _, _) =>
+                chain.Push(data, (flags & AudioClientBufferFlags.Silent) != 0);
+            _capture.RecordingStopped += (_, e) => { if (e.Exception != null) OnFault(e.Exception); };
+
+            // Render at the mix rate and channel count so the low-latency path can engage.
+            _output = new WasapiPlayerBuilder()
+                .WithDevice(renderDevice)
+                .WithSharedMode()
+                .WithEventSync()
+                .WithLatency(FallbackRenderMs)
+                .WithLowLatency()
+                .WithMmcssThreadPriority("Pro Audio")
+                .Build();
             _output.PlaybackStopped += (_, e) => { if (e.Exception != null) OnFault(e.Exception); };
-            _output.Init(chain);
+            _output.Init(chain.Output.ToWaveProvider());
 
             _capture.StartRecording();
             _output.Play();
+            DeviceLatencyInfo =
+                $"capture {_capture.LatencyMilliseconds} ms{(_capture.LowLatencyActive ? " (low-latency)" : "")}, " +
+                $"render {_output.LatencyMilliseconds} ms{(_output.LowLatencyActive ? " (low-latency)" : "")}";
             IsRunning = true;
         }
         catch
@@ -119,8 +136,8 @@ public sealed class AudioPipeline : IDisposable
         _capture?.Dispose(); _capture = null;
         _output?.Dispose(); _output = null;
         _denoiser?.Dispose(); _denoiser = null;
-        _denoise = null;
-        _buffer = null;
+        _chain = null;
+        DeviceLatencyInfo = "";
     }
 
     public void Dispose() => Stop();

@@ -33,7 +33,7 @@ using (var pipe = new AudioPipeline("Mic"))
     pipe.Faulted += m => fault = m;
     var model = Path.Combine(AppContext.BaseDirectory, "Models", "denoiser_model.onnx");
     pipe.Start(cat.Get(mic.Id)!, cat.Get(cableIn.Id)!, model);
-    Console.WriteLine($"Pipeline running (model loaded: {pipe.HasModel}). AI ON for {switchAt:0}s, then bypass.");
+    Console.WriteLine($"Pipeline running (model loaded: {pipe.HasModel}; {pipe.DeviceLatencyInfo}). AI ON for {switchAt:0}s, then bypass.");
 
     var sw = System.Diagnostics.Stopwatch.StartNew();
     double nextReport = 1;

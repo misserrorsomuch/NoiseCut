@@ -75,13 +75,11 @@ Console.WriteLine($"With 12 dB limit: gap noise reduction {Db(gapIn) - Db(gapLim
 dn.AttenuationLimitDb = 0;
 dn.Reset();
 
-// 3) Full app chain: 44.1 kHz stereo "capture" -> buffer -> mono -> 48k -> denoise -> 44.1k -> stereo.
+// 3) Full app chain: 44.1 kHz stereo "capture" -> mono -> 48k -> denoise -> buffer -> 44.1k -> stereo.
 var capFmt = WaveFormat.CreateIeeeFloatWaveFormat(44100, 2);
-var buf = new DriftCompensatedBuffer(capFmt, TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(80));
-ISampleProvider chain = new DownmixToMono(buf.ToSampleProvider());
-chain = new WdlResamplingSampleProvider(chain, 48000);
-var den = new DenoiseSampleProvider(chain, dn);
-chain = new UpmixFromMono(new WdlResamplingSampleProvider(den, 44100), 2);
+var mic = new MicChain(capFmt, 44100, 2, dn, TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(40));
+var buf = mic.Buffer;
+var chain = mic.Output;
 
 // Feed 10 ms capture packets and pull 10 ms render packets, like the real devices.
 var src44 = Resample(noisy, 48000, 44100);
@@ -94,12 +92,12 @@ for (int i = 0; i + pkt <= src44.Length; i += pkt)
     var st = new float[pkt * 2];
     for (int k = 0; k < pkt; k++) st[2 * k] = st[2 * k + 1] = src44[i + k];
     Buffer.BlockCopy(st, 0, capBytes, 0, capBytes.Length);
-    buf.Add(capBytes);
+    mic.Push(capBytes, false);
     int r = chain.Read(render);
     for (int k = 0; k < r; k += 2) outChain.Add(render[k]);
 }
-var (pi, po) = den.TakePeaks();
-Console.WriteLine($"App chain: produced {outChain.Count / 44100.0:0.00}s of 44.1k stereo audio, peaks in {pi:0.00} out {po:0.00}, buffer {buf.Buffered.TotalMilliseconds:0} ms, underruns {buf.Underruns}, overruns {buf.Overruns}");
+var (pi, po) = mic.TakePeaks();
+Console.WriteLine($"App chain: produced {outChain.Count / 44100.0:0.00}s of 44.1k stereo audio, peaks in {pi:0.00} out {po:0.00}, buffer {buf.Buffered.TotalMilliseconds:0} ms (margin {buf.Margin.TotalMilliseconds:0} ms), underruns {buf.Underruns}, overruns {buf.Overruns}");
 var chainArr = outChain.ToArray();
 var noisy44 = src44;
 int d44 = BestLag(Resample(clean, 48000, 44100), chainArr, 0, 4410);
