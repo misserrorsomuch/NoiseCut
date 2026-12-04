@@ -1,33 +1,25 @@
 # NoiseCut
 
-AI noise removal for Windows, for your **microphone** and for **incoming audio** (what other people send you on calls).
-It uses DeepFilterNet3 (48 kHz, streaming) through ONNX Runtime, and routes audio through VB-Audio virtual cables.
+AI noise removal for your **microphone** on Windows.
+It uses DeepFilterNet3 (48 kHz, streaming) through ONNX Runtime, and routes audio through a VB-Audio virtual cable.
+
+> The incoming-audio route (cleaning what other people send you) is disabled. It's gone from the window and the tray,
+> and any saved `Incoming` settings in `settings.json` are ignored.
 
 ## How the routing works
 
 ```
-Microphone route
-  Real mic ──► NoiseCut (AI) ──► "CABLE Input"      Apps record from "CABLE Output"
-
-Incoming route
-  Apps play to "CABLE-A Input" ──► "CABLE-A Output" ──► NoiseCut (AI) ──► Your speakers/headset
+Real mic ──► NoiseCut (AI) ──► "CABLE Input"      Apps record from "CABLE Output"
 ```
 
 ## Setup
 
-1. Install **VB-Audio Virtual Cable** from https://vb-audio.com/Cable/ (for the mic route).
-2. For incoming audio, also install **VB-Cable A+B** from the same page. It's donationware and adds a second and third cable.
-3. Reboot if the installer asks you to.
-4. Run NoiseCut and click **Refresh devices**. It picks sensible defaults:
-   - Microphone: your default mic → `CABLE Input`
-   - Incoming: `CABLE-A Output` → your default speakers
-5. Turn each route **ON**.
-6. In Discord, Zoom or Teams, set:
-   - **Microphone / input** = `CABLE Output (VB-Audio Virtual Cable)`
-   - **Speaker / output** = `CABLE-A Input (VB-Audio Cable A)`
-
-   To clean *all* system audio instead, make `CABLE-A Input` your Windows default playback device.
-   You can also send only some apps there from *Settings → System → Sound → Volume mixer*.
+1. Install **VB-Audio Virtual Cable** from https://vb-audio.com/Cable/.
+2. Reboot if the installer asks you to.
+3. Run NoiseCut and click **Refresh devices**. It picks your default mic → `CABLE Input`
+   (or `CABLE-B Input` if that's the only cable).
+4. Turn the microphone route **ON**.
+5. In Discord, Zoom or Teams, set **Microphone / input** = `CABLE Output (VB-Audio Virtual Cable)`.
 
 Closing the window keeps NoiseCut in the system tray. Settings are saved to `%AppData%\NoiseCut\settings.json`.
 Run `NoiseCut.exe --minimized` to start straight to the tray.
@@ -81,10 +73,9 @@ The measured mic → `CABLE Output` latency was about 220 ms. Roughly 60 ms of t
 | `src/NoiseCut/Audio/SampleProviders.cs` | Down/upmix, jitter buffer with drift control, denoise provider with meters |
 | `src/NoiseCut/Audio/DeviceCatalog.cs` | Endpoint listing and VB-Cable detection |
 | `src/NoiseCut/RouteCard.xaml(.cs)` | One route's UI (devices, toggle, strength, volume, meters) |
-| `src/NoiseCut/MainWindow.xaml(.cs)` | Two routes, setup banner, tray icon |
+| `src/NoiseCut/MainWindow.xaml(.cs)` | Microphone route, setup banner, tray icon |
 
 ## Known limits / next steps
-- Incoming audio is downmixed to mono before denoising, since the model is mono. Stereo music loses its width.
 - `WasapiCapture`/`WasapiOut` are NAudio's legacy classes. Moving to `WasapiRecorder`/`WasapiPlayer` could cut a few ms of latency.
 - Devices that are unplugged while a route is running stop that route. You have to turn it back on.
 - A custom virtual audio driver could replace VB-Cable later. The pipeline only needs an endpoint ID.

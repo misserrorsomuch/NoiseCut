@@ -8,7 +8,7 @@
         <Grid>
             <StackPanel>
                 <TextBlock Text="NoiseCut" FontSize="22" FontWeight="Bold"/>
-                <TextBlock Text="AI noise removal for your mic and the audio you hear." Foreground="{StaticResource Muted}"/>
+                <TextBlock Text="AI noise removal for your mic." Foreground="{StaticResource Muted}"/>
             </StackPanel>
             <Button x:Name="RefreshButton" Content="Refresh devices" HorizontalAlignment="Right" VerticalAlignment="Top"
                     Padding="10,4" Click="Refresh_Click"/>
@@ -20,7 +20,6 @@
         </Border>
 
         <local:RouteCard x:Name="MicCard" Margin="0,16,0,0"/>
-        <local:RouteCard x:Name="IncomingCard" Margin="0,12,0,0"/>
 
         <TextBlock Margin="0,14,0,0" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"
                    Text="Closing this window keeps NoiseCut running in the system tray. Right-click the tray icon to quit."/>

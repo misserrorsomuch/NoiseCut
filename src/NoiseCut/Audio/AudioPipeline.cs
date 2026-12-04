@@ -11,7 +11,7 @@ namespace NoiseCut.Audio;
 /// <summary>
 /// One capture device -> AI denoise -> one render device.
 ///   Mic route:      real microphone  -> NoiseCut -> "CABLE Input"   (apps record from "CABLE Output")
-///   Incoming route: "CABLE-A Output" -> NoiseCut -> real speakers   (apps play to "CABLE-A Input")
+///   (An incoming route, "CABLE-A Output" -> NoiseCut -> speakers, used to exist and is disabled.)
 /// The render device's clock drives processing; a drift-compensated buffer sits between the two.
 /// </summary>
 public sealed class AudioPipeline : IDisposable
