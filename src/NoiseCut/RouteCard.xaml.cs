@@ -20,6 +20,12 @@ public partial class RouteCard : UserControl
 
     public bool IsActive => _pipeline?.IsRunning ?? false;
 
+    public string Subtitle
+    {
+        get => SubtitleText.Text;
+        set => SubtitleText.Text = value;
+    }
+
     public void Initialize(string title, string subtitle, RouteSettings settings, DeviceCatalog catalog,
                            string? modelPath, Func<IReadOnlyList<AudioDeviceInfo>, IReadOnlyList<AudioDeviceInfo>, (string? input, string? output)> defaults)
     {

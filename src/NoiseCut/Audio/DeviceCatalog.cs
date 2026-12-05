@@ -47,5 +47,21 @@ public sealed class DeviceCatalog : IDisposable
     public static AudioDeviceInfo? FindCable(IEnumerable<AudioDeviceInfo> devices, string suffix, string side) =>
         devices.FirstOrDefault(d => d.Name.Contains($"CABLE{suffix} {side}", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>
+    /// The cable for the mic route: NoiseCut plays into <c>input</c> (a render endpoint) and other
+    /// apps record from <c>output</c> (its capture side, null if missing). Tries the plain cable,
+    /// then B, then A.
+    /// </summary>
+    public static (AudioDeviceInfo input, AudioDeviceInfo? output)? FindMicCable(
+        IEnumerable<AudioDeviceInfo> inputs, IEnumerable<AudioDeviceInfo> outputs)
+    {
+        foreach (var suffix in new[] { "", "-B", "-A" })
+        {
+            var input = FindCable(outputs, suffix, "Input");
+            if (input != null) return (input, FindCable(inputs, suffix, "Output"));
+        }
+        return null;
+    }
+
     public void Dispose() => _enum.Dispose();
 }
