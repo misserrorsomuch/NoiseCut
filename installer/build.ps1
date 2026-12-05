@@ -1,7 +1,7 @@
 # Builds artifacts\installer\NoiseCut-Setup-<version>.exe
 # Usage: powershell -ExecutionPolicy Bypass -File installer\build.ps1 [-Version 1.2.3]
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.1.0"
 )
 
 $ErrorActionPreference = "Stop"

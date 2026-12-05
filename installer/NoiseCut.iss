@@ -2,7 +2,7 @@
 ; Build with installer\build.ps1, which publishes the app first and passes AppVersion / PublishDir.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\artifacts\publish"

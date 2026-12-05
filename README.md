@@ -55,7 +55,7 @@ SHA-256 `fe5eb64fa2e4154c83f8e4935e82871c850c154387ee892e0ab65fe179e7d8c9`.
 Requires Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.1.0
 ```
 
 This publishes the app and writes `artifacts\installer\NoiseCut-Setup-<version>.exe`. The setup:
