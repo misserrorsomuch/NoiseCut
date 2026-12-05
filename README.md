@@ -1,6 +1,6 @@
 # NoiseCut
 
-Warning: This app was built by Claude Opus 5.5. I personally contributed no code. I cannot guarantee it will work properly in other setups.
+Warning: This app was built by Claude Opus 5.5. I personally contributed no code. I cannot guarantee it will work properly in other setups. I will try to respond to any issues if someone comes across this repo.
 
 AI noise removal for Windows, for your **microphone** and for **incoming audio** (what other people send you on calls).
 It uses DeepFilterNet3 (48 kHz, streaming) through ONNX Runtime, and routes audio through VB-Audio virtual cables.
