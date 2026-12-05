@@ -50,6 +50,21 @@ It's a streaming DeepFilterNet3 export from the grazder/DeepFilterNet `torchDF` 
 huggingface.co/kimtos-labs/denoiser-dfn3. It's MIT/Apache-2.0 licensed.
 SHA-256 `fe5eb64fa2e4154c83f8e4935e82871c850c154387ee892e0ab65fe179e7d8c9`.
 
+## Installer
+
+Requires Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.0.0
+```
+
+This publishes the app and writes `artifacts\installer\NoiseCut-Setup-<version>.exe`. The setup:
+- installs per-user with no admin prompt by default, and offers an all-users option;
+- checks for the .NET 10 Desktop Runtime and links to the download if it's missing;
+- can add a desktop shortcut and start NoiseCut in the tray at sign-in (both off by default);
+- offers to open the VB-Cable download page at the end;
+- asks whether to delete `%AppData%\NoiseCut` on uninstall.
+
 ## Offline bench
 
 `tools/NoiseCut.Bench` runs the denoiser and the full resampling/buffer chain on a synthetic noisy clip. It needs no audio devices.
