@@ -31,10 +31,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        MicCard.Initialize(
-            "Microphone",
-            "Cleans your mic, then sends it to a virtual cable. In Discord, Zoom or Teams, pick \"CABLE Output\" as your microphone.",
-            _settings.Mic, _catalog, ModelPath, MicDefaults);
+        MicCard.Initialize("Microphone", MicSubtitle(), _settings.Mic, _catalog, ModelPath, MicDefaults);
 
         // The incoming-audio route is disabled. Its saved settings (_settings.Incoming) are
         // kept in settings.json but never read, so it can't start.
@@ -50,20 +47,27 @@ public partial class MainWindow : Window
         CreateTray();
     }
 
-    // Mic: real microphone -> "CABLE Input" (VB-Cable), falling back to "CABLE-B Input".
+    // Mic: real microphone -> "CABLE Input" (VB-Cable), falling back to "CABLE-B Input", then "CABLE-A Input".
     private (string?, string?) MicDefaults(IReadOnlyList<AudioDeviceInfo> inputs, IReadOnlyList<AudioDeviceInfo> outputs)
     {
         var defMic = _catalog.DefaultId(DataFlow.Capture);
         string? input = inputs.FirstOrDefault(d => d.Id == defMic && !d.IsVirtualCable)?.Id
                         ?? inputs.FirstOrDefault(d => !d.IsVirtualCable)?.Id;
-        string? output = (DeviceCatalog.FindCable(outputs, "", "Input") ?? DeviceCatalog.FindCable(outputs, "-B", "Input"))?.Id;
+        string? output = DeviceCatalog.FindMicCable(inputs, outputs)?.input.Id;
         return (input, output);
+    }
+
+    // Names the cable's recording side that apps should pick, e.g. "CABLE-B Output".
+    private string MicSubtitle()
+    {
+        var cable = DeviceCatalog.FindMicCable(_catalog.Inputs(), _catalog.Outputs());
+        string source = cable?.output?.Name is { } name ? name.Split(" (")[0] : "CABLE Output";
+        return $"Cleans your mic, then sends it to a virtual cable. In Discord, Zoom or Teams, pick \"{source}\" as your microphone.";
     }
 
     private void UpdateSetupBanner()
     {
-        var outputs = _catalog.Outputs();
-        bool hasCable = DeviceCatalog.FindCable(outputs, "", "Input") != null || DeviceCatalog.FindCable(outputs, "-B", "Input") != null;
+        bool hasCable = DeviceCatalog.FindMicCable(_catalog.Inputs(), _catalog.Outputs()) != null;
         var notes = new List<string>();
         if (ModelPath == null)
             notes.Add("The AI model (Models\\denoiser_model.onnx) is missing, so audio passes through unprocessed.");
@@ -79,6 +83,7 @@ public partial class MainWindow : Window
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {
         MicCard.RefreshDevices(MicDefaults);
+        MicCard.Subtitle = MicSubtitle();
         UpdateSetupBanner();
     }
 

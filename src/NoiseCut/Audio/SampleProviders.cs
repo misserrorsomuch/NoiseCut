@@ -1,4 +1,5 @@
 using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 
 namespace NoiseCut.Audio;
 
@@ -70,106 +71,286 @@ public sealed class UpmixFromMono : ISampleProvider
 }
 
 /// <summary>
-/// Wraps a BufferedWaveProvider fed by a capture device and read by a render device.
-/// The two devices run on separate clocks, so the buffer slowly fills or drains. When it
-/// grows past the target, the oldest audio is dropped so latency stays bounded. On underrun
-/// the reader gets silence (ReadFully).
+/// Jitter buffer between the capture side (which pushes processed audio) and the render device
+/// (which pulls it); the two run on separate clocks. Keeps latency at the lowest level that
+/// doesn't underrun:
+///  - It tracks the lowest fill level seen right after each read over a short window. Anything
+///    above <see cref="Margin"/> at that low point is pure latency, so it's trimmed (with a short
+///    crossfade, so there's no click).
+///  - Each underrun raises the margin a step; a long underrun-free stretch lowers it again. If
+///    lowering it causes an underrun, the wait before the next attempt doubles, so the margin
+///    settles instead of cycling through a dropout every so often.
+/// On underrun the reader gets silence while the buffer re-primes.
 /// </summary>
-public sealed class DriftCompensatedBuffer : IWaveProvider
+public sealed class DriftCompensatedBuffer : ISampleProvider
 {
-    private readonly BufferedWaveProvider _inner;
-    private readonly int _maxBytes;
-    private readonly int _targetBytes;
-    private readonly byte[] _discard;
+    private const double WindowSeconds = 0.5;       // min-fill measurement window
+    private const double HysteresisSeconds = 0.002; // ignore slack smaller than this
+    private const double MaxTrimSeconds = 0.010;    // largest single trim
+    private const double FadeSeconds = 0.002;       // crossfade length for trims
+    private const double StepSeconds = 0.003;       // margin change per underrun / relax
+    private const double MinMarginSeconds = 0.004;  // floor the margin can relax down to
+    private const double RelaxAfterSeconds = 20;    // underrun-free time before lowering margin
+    private const double MaxRelaxAfterSeconds = 600;
+    private const double HardMaxSeconds = 0.150;    // never hold more than this
+    private const double StartupGraceSeconds = 0.25; // devices deliver unevenly right after starting
 
-    public DriftCompensatedBuffer(WaveFormat format, TimeSpan target, TimeSpan max)
-    {
-        _inner = new BufferedWaveProvider(format, TimeSpan.FromSeconds(1))
-        {
-            DiscardOnBufferOverflow = true,
-            ReadFully = true,
-        };
-        _targetBytes = Align((int)(format.AverageBytesPerSecond * target.TotalSeconds), format.BlockAlign);
-        _maxBytes = Align((int)(format.AverageBytesPerSecond * max.TotalSeconds), format.BlockAlign);
-        _discard = new byte[_inner.BufferLength];
-    }
+    private readonly object _lock = new();
+    private readonly int _ch, _rate;
+    private readonly float[] _ring;
+    private int _readPos, _count; // in samples (interleaved)
 
-    public WaveFormat WaveFormat => _inner.WaveFormat;
-
-    public TimeSpan Buffered => _inner.BufferedDuration;
-
-    public void Add(ReadOnlySpan<byte> data) => _inner.AddSamples(data);
-
-    public void Clear() => _inner.ClearBuffer();
-
-    public int Read(Span<byte> buffer)
-    {
-        int buffered = _inner.BufferedBytes;
-
-        // Jitter buffer: after start or an underrun, output silence (without consuming) until
-        // there's a target's worth of audio queued. Otherwise every read would drain the buffer
-        // to zero and pad with silence, chopping the audio.
-        if (!_primed)
-        {
-            if (buffered < _targetBytes + buffer.Length)
-            {
-                buffer.Clear();
-                return buffer.Length;
-            }
-            _primed = true;
-        }
-        else if (buffered < buffer.Length)
-        {
-            _primed = false;
-            Underruns++;
-            buffer.Clear();
-            return buffer.Length;
-        }
-
-        if (buffered > _maxBytes)
-        {
-            int drop = Align(buffered - _targetBytes, WaveFormat.BlockAlign);
-            _inner.Read(_discard.AsSpan(0, Math.Min(drop, _discard.Length)));
-            Overruns++;
-        }
-        return _inner.Read(buffer);
-    }
-
+    private readonly int _minMargin, _maxMargin, _step, _hyst, _maxTrim, _fade, _window, _maxRelaxAfter, _hardMax, _grace; // frames
+    private int _margin, _relaxAfter;
+    private bool _relaxed; // margin was lowered and hasn't been proven safe yet
+    private int _framesOut; // frames handed out since start, up to _grace
     private bool _primed;
+    private int _minFill = int.MaxValue, _windowFrames, _sinceUnderrun, _pendingTrim;
 
-    /// <summary>Times the reader ran dry (capture slower than render).</summary>
-    public int Underruns { get; private set; }
-
-    /// <summary>Times old audio was dropped to cap latency (capture faster than render).</summary>
-    public int Overruns { get; private set; }
-
-    private static int Align(int bytes, int block) => bytes - bytes % block;
-}
-
-/// <summary>
-/// Pulls 48 kHz mono audio, runs it through DeepFilterNet in 10 ms frames, and reports levels.
-/// When disabled, audio passes through with the same framing so latency doesn't jump on toggle.
-/// </summary>
-public sealed class DenoiseSampleProvider : ISampleProvider
-{
-    private readonly ISampleProvider _source;
-    private readonly DeepFilterDenoiser? _denoiser;
-    private readonly float[] _in = new float[DeepFilterDenoiser.FrameSize];
-    private readonly float[] _out = new float[DeepFilterDenoiser.FrameSize];
-    private int _outPos = DeepFilterDenoiser.FrameSize; // empty
-    private float _peakIn, _peakOut;
-    private double _procTicks, _audioTicks;
-
-    public DenoiseSampleProvider(ISampleProvider source, DeepFilterDenoiser? denoiser)
+    /// <param name="margin">Starting safety margin kept after each read. It adapts from there.</param>
+    /// <param name="maxMargin">Upper bound the margin can grow to after repeated underruns.</param>
+    public DriftCompensatedBuffer(int sampleRate, int channels, TimeSpan margin, TimeSpan maxMargin)
     {
-        if (source.WaveFormat.SampleRate != DeepFilterDenoiser.SampleRate || source.WaveFormat.Channels != 1)
-            throw new ArgumentException("Denoiser input must be 48 kHz mono.");
-        _source = source;
-        _denoiser = denoiser;
-        WaveFormat = source.WaveFormat;
+        _ch = channels;
+        _rate = sampleRate;
+        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(_rate, _ch);
+        _ring = new float[_rate * _ch]; // 1 s
+
+        int F(double s) => Math.Max(1, (int)(s * _rate));
+        _margin = F(margin.TotalSeconds);
+        _minMargin = Math.Min(_margin, F(MinMarginSeconds));
+        _maxMargin = Math.Max(_margin, F(maxMargin.TotalSeconds));
+        _step = F(StepSeconds);
+        _hyst = F(HysteresisSeconds);
+        _maxTrim = F(MaxTrimSeconds);
+        _fade = F(FadeSeconds);
+        _window = F(WindowSeconds);
+        _relaxAfter = F(RelaxAfterSeconds);
+        _maxRelaxAfter = F(MaxRelaxAfterSeconds);
+        _hardMax = F(HardMaxSeconds);
+        _grace = F(StartupGraceSeconds);
     }
 
     public WaveFormat WaveFormat { get; }
+
+    public TimeSpan Buffered { get { lock (_lock) return TimeSpan.FromSeconds((double)_count / _ch / _rate); } }
+
+    /// <summary>Current safety margin the buffer aims to keep after each read.</summary>
+    public TimeSpan Margin => TimeSpan.FromSeconds((double)_margin / _rate);
+
+    /// <summary>Times the reader ran dry (capture slower than render, or too little margin).</summary>
+    public int Underruns { get; private set; }
+
+    /// <summary>Times excess audio was dropped to cut latency (capture faster than render, or slack).</summary>
+    public int Overruns { get; private set; }
+
+    public void Add(ReadOnlySpan<float> samples)
+    {
+        lock (_lock)
+        {
+            if (samples.Length > _ring.Length) samples = samples[^_ring.Length..];
+            int overflow = _count + samples.Length - _ring.Length;
+            if (overflow > 0)
+            {
+                overflow += (_ch - overflow % _ch) % _ch;
+                Consume(overflow);
+                Overruns++;
+            }
+            int w = (_readPos + _count) % _ring.Length;
+            int first = Math.Min(samples.Length, _ring.Length - w);
+            samples[..first].CopyTo(_ring.AsSpan(w));
+            samples[first..].CopyTo(_ring);
+            _count += samples.Length;
+        }
+    }
+
+    public void Clear() { lock (_lock) { _count = 0; _primed = false; _framesOut = 0; } }
+
+    public int Read(Span<float> buffer)
+    {
+        int frames = buffer.Length / _ch;
+        int need = frames * _ch;
+        lock (_lock)
+        {
+            int have = _count / _ch;
+
+            // Prime (after start or an underrun): output silence until a margin's worth plus
+            // this read is queued, so the reader doesn't immediately run dry again.
+            if (!_primed)
+            {
+                if (have < _margin + frames) { buffer[..need].Clear(); return need; }
+                _primed = true;
+                _minFill = int.MaxValue;
+                _windowFrames = 0;
+            }
+            else if (have < frames && _framesOut < _grace)
+            {
+                // Startup hiccup: re-prime, but don't treat it as a sign the margin is too small.
+                _primed = false;
+                buffer[..need].Clear();
+                return need;
+            }
+            else if (have < frames)
+            {
+                _primed = false;
+                Underruns++;
+                _sinceUnderrun = 0;
+                _margin = Math.Min(_margin + _step, _maxMargin);
+                if (_relaxed) _relaxAfter = Math.Min(_relaxAfter * 2, _maxRelaxAfter);
+                _relaxed = false;
+                _pendingTrim = 0;
+                buffer[..need].Clear();
+                return need;
+            }
+
+            // Safety net: never let latency run away even inside a window.
+            if (have - frames > _hardMax) _pendingTrim = Math.Max(_pendingTrim, have - frames - _margin);
+
+            int trim = _pendingTrim > 0 ? Math.Max(0, Math.Min(_pendingTrim, have - frames - _fade)) : 0;
+            if (trim > 0)
+            {
+                // Skip `trim` frames, crossfading from the audio being skipped into what follows.
+                int fade = Math.Min(_fade, frames);
+                for (int f = 0; f < frames; f++)
+                {
+                    for (int c = 0; c < _ch; c++)
+                    {
+                        float b = Peek((trim + f) * _ch + c);
+                        if (f < fade)
+                        {
+                            float wIn = (f + 0.5f) / fade;
+                            b = Peek(f * _ch + c) * (1 - wIn) + b * wIn;
+                        }
+                        buffer[f * _ch + c] = b;
+                    }
+                }
+                Consume((frames + trim) * _ch);
+                _pendingTrim -= trim;
+                Overruns++;
+            }
+            else
+            {
+                int first = Math.Min(need, _ring.Length - _readPos);
+                _ring.AsSpan(_readPos, first).CopyTo(buffer);
+                _ring.AsSpan(0, need - first).CopyTo(buffer[first..]);
+                Consume(need);
+            }
+
+            // Measure the slack left right after the read, then decide on trims/relaxing.
+            _minFill = Math.Min(_minFill, _count / _ch);
+            _windowFrames += frames;
+            _sinceUnderrun += frames;
+            if (_framesOut < _grace) _framesOut += frames;
+            if (_windowFrames >= _window)
+            {
+                if (_sinceUnderrun >= _relaxAfter)
+                {
+                    _relaxed = _margin > _minMargin;
+                    _margin = Math.Max(_minMargin, _margin - _step);
+                    _sinceUnderrun = 0;
+                }
+                int excess = _minFill - _margin;
+                if (excess > _hyst && _pendingTrim == 0) _pendingTrim = Math.Min(excess, _maxTrim);
+                _minFill = int.MaxValue;
+                _windowFrames = 0;
+            }
+        }
+        return need;
+    }
+
+    private float Peek(int offset) => _ring[(_readPos + offset) % _ring.Length];
+
+    private void Consume(int samples)
+    {
+        _readPos = (_readPos + samples) % _ring.Length;
+        _count -= samples;
+    }
+}
+
+/// <summary>Turns raw WASAPI capture bytes (float32 or 16/24/32-bit PCM) into float samples.</summary>
+public sealed class SampleDecoder
+{
+    private static readonly Guid IeeeFloatSubtype = new("00000003-0000-0010-8000-00aa00389b71");
+    private readonly int _bytes;
+    private readonly bool _float;
+
+    public SampleDecoder(WaveFormat f)
+    {
+        _bytes = f.BitsPerSample / 8;
+        _float = f.Encoding == WaveFormatEncoding.IeeeFloat
+            || (f is WaveFormatExtensible ext && ext.SubFormat == IeeeFloatSubtype);
+        if (!(_float ? _bytes == 4 : _bytes is 2 or 3 or 4))
+            throw new NotSupportedException($"Unsupported capture format: {f}");
+    }
+
+    public int SampleCount(int byteCount) => byteCount / _bytes;
+
+    public void Decode(ReadOnlySpan<byte> d, Span<float> dest)
+    {
+        int n = Math.Min(dest.Length, d.Length / _bytes);
+        if (_float) { System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(d[..(n * 4)]).CopyTo(dest); return; }
+        for (int i = 0; i < n; i++)
+            dest[i] = _bytes switch
+            {
+                2 => BitConverter.ToInt16(d.Slice(i * 2, 2)) / 32768f,
+                3 => ((d[i * 3] << 8 | d[i * 3 + 1] << 16 | d[i * 3 + 2] << 24) >> 8) / 8388608f,
+                _ => BitConverter.ToInt32(d.Slice(i * 4, 4)) / 2147483648f,
+            };
+    }
+}
+
+/// <summary>
+/// The mic route's processing, split by thread so the render callback stays cheap:
+///   capture thread: <see cref="Push"/> -> mono -> 48 kHz -> DeepFilterNet (10 ms frames) -> jitter buffer
+///   render thread:  <see cref="Output"/> = jitter buffer -> render rate -> render channels
+/// The model runs as soon as each frame's worth of audio arrives, so audio never waits for a
+/// render callback to come around, and a short render period can't be starved by model compute.
+/// When the AI is disabled, audio passes through with the same framing so latency doesn't jump.
+/// </summary>
+public sealed class MicChain
+{
+    private const int Frame = DeepFilterDenoiser.FrameSize;
+
+    private readonly SampleDecoder _decoder;
+    private readonly int _capChannels, _capRate;
+    private readonly NAudio.Dsp.WdlResampler? _resampler;
+    private readonly DeepFilterDenoiser? _denoiser;
+    private readonly DriftCompensatedBuffer _buffer;
+    private float[] _raw = [], _mono = [], _resampled = [];
+    private readonly float[] _pending = new float[Frame * 4];
+    private int _pendingCount;
+    private readonly float[] _frame = new float[Frame];
+    private float _peakIn, _peakOut;
+    private double _procTicks, _audioTicks;
+
+    public MicChain(WaveFormat captureFormat, int renderRate, int renderChannels, DeepFilterDenoiser? denoiser,
+                    TimeSpan margin, TimeSpan maxMargin)
+    {
+        _decoder = new SampleDecoder(captureFormat);
+        _capChannels = captureFormat.Channels;
+        _capRate = captureFormat.SampleRate;
+        _denoiser = denoiser;
+        if (captureFormat.SampleRate != DeepFilterDenoiser.SampleRate)
+        {
+            // Input-driven ("feed mode"): every captured sample goes in, whatever comes out is used.
+            _resampler = new NAudio.Dsp.WdlResampler();
+            _resampler.SetMode(true, 2, false, 64, 32);
+            _resampler.SetFilterParms(0.693f, 0.707f);
+            _resampler.SetFeedMode(true);
+            _resampler.SetRates(captureFormat.SampleRate, DeepFilterDenoiser.SampleRate);
+        }
+        _buffer = new DriftCompensatedBuffer(DeepFilterDenoiser.SampleRate, 1, margin, maxMargin);
+
+        ISampleProvider output = _buffer;
+        if (renderRate != DeepFilterDenoiser.SampleRate)
+            output = new WdlResamplingSampleProvider(output, renderRate);
+        Output = new UpmixFromMono(output, renderChannels);
+    }
+
+    /// <summary>Render-side audio at the render device's rate and channel count.</summary>
+    public ISampleProvider Output { get; }
+
+    public DriftCompensatedBuffer Buffer => _buffer;
 
     public volatile bool Enabled = true;
 
@@ -194,62 +375,85 @@ public sealed class DenoiseSampleProvider : ISampleProvider
         return r;
     }
 
-    public int Read(Span<float> buffer)
+    /// <summary>Capture thread: feed one WASAPI packet.</summary>
+    public void Push(ReadOnlySpan<byte> data, bool silent)
     {
-        int written = 0;
-        while (written < buffer.Length)
+        int samples = _decoder.SampleCount(data.Length);
+        int frames = samples / _capChannels;
+        if (frames == 0) return;
+        Grow(ref _raw, samples);
+        Grow(ref _mono, frames);
+        if (silent) _mono.AsSpan(0, frames).Clear();
+        else
         {
-            if (_outPos >= _out.Length)
+            _decoder.Decode(data, _raw);
+            if (_capChannels == 1) _raw.AsSpan(0, frames).CopyTo(_mono);
+            else
             {
-                int got = ReadFrame();
-                if (got == 0) break;
-                _outPos = 0;
+                float scale = 1f / _capChannels;
+                for (int f = 0; f < frames; f++)
+                {
+                    float sum = 0;
+                    for (int c = 0, b = f * _capChannels; c < _capChannels; c++) sum += _raw[b + c];
+                    _mono[f] = sum * scale;
+                }
             }
-            int n = Math.Min(buffer.Length - written, _out.Length - _outPos);
-            _out.AsSpan(_outPos, n).CopyTo(buffer.Slice(written, n));
-            _outPos += n;
-            written += n;
         }
-        return written;
+
+        ReadOnlySpan<float> at48 = _mono.AsSpan(0, frames);
+        if (_resampler != null)
+        {
+            int inNeeded = _resampler.ResamplePrepare(frames, 1, out Span<float> inBuf);
+            _mono.AsSpan(0, Math.Min(frames, inNeeded)).CopyTo(inBuf);
+            int maxOut = (int)((long)frames * DeepFilterDenoiser.SampleRate / _capRate) + 64;
+            Grow(ref _resampled, maxOut);
+            int got = _resampler.ResampleOut(_resampled, inNeeded, maxOut, 1);
+            at48 = _resampled.AsSpan(0, got);
+        }
+
+        // Cut into 10 ms frames; process each as soon as it's complete.
+        while (at48.Length > 0)
+        {
+            int n = Math.Min(at48.Length, Frame - _pendingCount);
+            at48[..n].CopyTo(_pending.AsSpan(_pendingCount));
+            _pendingCount += n;
+            at48 = at48[n..];
+            if (_pendingCount == Frame)
+            {
+                ProcessFrame();
+                _pendingCount = 0;
+            }
+        }
     }
 
-    private int ReadFrame()
-    {
-        int got = 0;
-        while (got < _in.Length)
-        {
-            int r = _source.Read(_in.AsSpan(got));
-            if (r == 0) break;
-            got += r;
-        }
-        if (got == 0) return 0;
-        if (got < _in.Length) Array.Clear(_in, got, _in.Length - got);
 
+    private void ProcessFrame()
+    {
+        var input = _pending.AsSpan(0, Frame);
         float pin = 0;
-        foreach (var s in _in) pin = Math.Max(pin, Math.Abs(s));
+        foreach (var s in input) pin = Math.Max(pin, Math.Abs(s));
         _peakIn = Math.Max(_peakIn, pin);
 
         if (Enabled && _denoiser != null)
         {
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            try { _denoiser.Process(_in, _out); }
-            catch { _in.CopyTo(_out, 0); }
+            try { _denoiser.Process(input, _frame); }
+            catch { input.CopyTo(_frame); }
             _procTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
         }
-        else
-        {
-            _in.CopyTo(_out, 0);
-        }
-        _audioTicks += System.Diagnostics.Stopwatch.Frequency * (double)DeepFilterDenoiser.FrameSize / DeepFilterDenoiser.SampleRate;
+        else input.CopyTo(_frame);
+        _audioTicks += System.Diagnostics.Stopwatch.Frequency * (double)Frame / DeepFilterDenoiser.SampleRate;
 
         float g = Gain, pout = 0;
-        for (int i = 0; i < _out.Length; i++)
+        for (int i = 0; i < Frame; i++)
         {
-            float v = Math.Clamp(_out[i] * g, -1f, 1f);
-            _out[i] = v;
+            float v = Math.Clamp(_frame[i] * g, -1f, 1f);
+            _frame[i] = v;
             pout = Math.Max(pout, Math.Abs(v));
         }
         _peakOut = Math.Max(_peakOut, pout);
-        return _out.Length;
+        _buffer.Add(_frame);
     }
+
+    private static void Grow(ref float[] a, int n) { if (a.Length < n) a = new float[n]; }
 }

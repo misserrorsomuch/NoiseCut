@@ -3,8 +3,9 @@ using NAudio.Wave;
 using NoiseCut.Audio;
 
 // Usage: NoiseCut.LiveTest <outDir> [seconds]
-// Mic route on real devices: default comms mic -> NoiseCut -> "CABLE Input".
-// Records the raw mic and "CABLE Output" at the same time, then compares noise floors.
+// Mic route on real devices: the app's saved mic (else the default comms mic) -> NoiseCut ->
+// "CABLE Input" (else "CABLE-B Input", else "CABLE-A Input", as the app picks).
+// Records the raw mic and that cable's output at the same time, then compares noise floors.
 // First ~2/3 of the run has AI on, the rest is bypass (route check: levels should match).
 string outDir = args.Length > 0 ? args[0] : AppContext.BaseDirectory;
 double total = args.Length > 1 ? double.Parse(args[1]) : 15;
@@ -15,9 +16,20 @@ using var cat = new DeviceCatalog();
 var inputs = cat.Inputs();
 var outputs = cat.Outputs();
 var defMicId = cat.DefaultId(DataFlow.Capture);
-var mic = inputs.FirstOrDefault(d => d.Id == defMicId && !d.IsVirtualCable) ?? inputs.First(d => !d.IsVirtualCable);
-var cableIn = DeviceCatalog.FindCable(outputs, "", "Input") ?? throw new Exception("CABLE Input not found");
-var cableOut = DeviceCatalog.FindCable(inputs, "", "Output") ?? throw new Exception("CABLE Output not found");
+string? savedMicId = null;
+try
+{
+    var settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NoiseCut", "settings.json");
+    using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(settingsPath));
+    savedMicId = doc.RootElement.GetProperty("Mic").GetProperty("InputId").GetString();
+}
+catch { } // no settings yet: fall back to the default mic
+var mic = inputs.FirstOrDefault(d => d.Id == savedMicId && !d.IsVirtualCable)
+          ?? inputs.FirstOrDefault(d => d.Id == defMicId && !d.IsVirtualCable)
+          ?? inputs.First(d => !d.IsVirtualCable);
+var cable = DeviceCatalog.FindMicCable(inputs, outputs) ?? throw new Exception("No VB-Cable found (CABLE, CABLE-B or CABLE-A Input)");
+var cableIn = cable.input;
+var cableOut = cable.output ?? throw new Exception($"Found {cableIn.Name} but not its Output side");
 Console.WriteLine($"Mic:        {mic.Name}");
 Console.WriteLine($"Route to:   {cableIn.Name}");
 Console.WriteLine($"Record from:{cableOut.Name}");
@@ -33,7 +45,7 @@ using (var pipe = new AudioPipeline("Mic"))
     pipe.Faulted += m => fault = m;
     var model = Path.Combine(AppContext.BaseDirectory, "Models", "denoiser_model.onnx");
     pipe.Start(cat.Get(mic.Id)!, cat.Get(cableIn.Id)!, model);
-    Console.WriteLine($"Pipeline running (model loaded: {pipe.HasModel}). AI ON for {switchAt:0}s, then bypass.");
+    Console.WriteLine($"Pipeline running (model loaded: {pipe.HasModel}; {pipe.DeviceLatencyInfo}). AI ON for {switchAt:0}s, then bypass.");
 
     var sw = System.Diagnostics.Stopwatch.StartNew();
     double nextReport = 1;
