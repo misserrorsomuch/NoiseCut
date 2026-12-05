@@ -7,7 +7,7 @@ namespace NoiseCut.Audio;
 /// <summary>
 /// One capture device -> AI denoise -> one render device.
 ///   Mic route:      real microphone  -> NoiseCut -> "CABLE Input"   (apps record from "CABLE Output")
-///   (An incoming route, "CABLE-A Output" -> NoiseCut -> speakers, used to exist and is disabled.)
+///   Incoming route: "CABLE-A Output" -> NoiseCut -> real speakers   (apps play to "CABLE-A Input")
 /// Audio is denoised on the capture thread as it arrives; an adaptive jitter buffer hands it to
 /// the render device, which runs on its own clock.
 /// Both ends ask for IAudioClient3 low-latency shared mode (falling back to standard shared mode

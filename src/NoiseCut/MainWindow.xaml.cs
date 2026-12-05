@@ -15,7 +15,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(50) };
     private readonly DispatcherTimer _saveTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private Forms.NotifyIcon? _tray;
-    private Forms.ToolStripMenuItem? _trayMic;
+    private Forms.ToolStripMenuItem? _trayMic, _trayIncoming;
     private bool _quitting;
 
     public static string? ModelPath
@@ -33,14 +33,16 @@ public partial class MainWindow : Window
 
         MicCard.Initialize("Microphone", MicSubtitle(), _settings.Mic, _catalog, ModelPath, MicDefaults);
 
-        // The incoming-audio route is disabled. Its saved settings (_settings.Incoming) are
-        // kept in settings.json but never read, so it can't start.
+        // Initialized after the mic card so the incoming defaults can avoid the mic's cable.
+        IncomingCard.Initialize("Incoming audio", IncomingSubtitle(), _settings.Incoming, _catalog, ModelPath, IncomingDefaults);
 
         MicCard.SettingsChanged += ScheduleSave;
+        IncomingCard.SettingsChanged += ScheduleSave;
         MicCard.ActiveChanged += _ => UpdateTray();
+        IncomingCard.ActiveChanged += _ => UpdateTray();
 
         _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); _settings.Save(); };
-        _timer.Tick += (_, _) => MicCard.Tick();
+        _timer.Tick += (_, _) => { MicCard.Tick(); IncomingCard.Tick(); };
         _timer.Start();
 
         UpdateSetupBanner();
@@ -65,17 +67,50 @@ public partial class MainWindow : Window
         return $"Cleans your mic, then sends it to a virtual cable. In Discord, Zoom or Teams, pick \"{source}\" as your microphone.";
     }
 
+    // Incoming: a second cable's "Output" (what apps play into its "Input") -> real speakers.
+    // Prefers CABLE-A, then CABLE-B, then the plain cable, never the one the mic route plays into.
+    private (string?, string?) IncomingDefaults(IReadOnlyList<AudioDeviceInfo> inputs, IReadOnlyList<AudioDeviceInfo> outputs)
+    {
+        string? input = DeviceCatalog.FindIncomingCable(inputs, outputs, _settings.Mic.OutputId)?.output.Id;
+        var defSpk = _catalog.DefaultId(DataFlow.Render);
+        string? output = outputs.FirstOrDefault(d => d.Id == defSpk && !d.IsVirtualCable)?.Id
+                         ?? outputs.FirstOrDefault(d => !d.IsVirtualCable)?.Id;
+        return (input, output);
+    }
+
+    // Names the cable's playback side that call apps should use as their speaker, e.g. "CABLE-A Input".
+    // Follows the card's chosen source when it's a cable, otherwise the detected incoming cable.
+    private string IncomingSubtitle()
+    {
+        var inputs = _catalog.Inputs();
+        var outputs = _catalog.Outputs();
+        string? sink = null;
+        var source = inputs.FirstOrDefault(d => d.Id == _settings.Incoming.InputId);
+        if (source != null && source.Name.Contains(" Output", StringComparison.OrdinalIgnoreCase) && source.IsVirtualCable)
+        {
+            string prefix = source.Name.Split(" Output")[0];
+            sink = outputs.FirstOrDefault(d => d.Name.StartsWith(prefix + " Input", StringComparison.OrdinalIgnoreCase))?.Name;
+        }
+        sink ??= DeviceCatalog.FindIncomingCable(inputs, outputs, _settings.Mic.OutputId)?.input.Name;
+        string label = sink?.Split(" (")[0] ?? "CABLE-A Input";
+        return $"Cleans what other people send you. Set your call app's speaker to \"{label}\", and NoiseCut plays the cleaned audio on your real speakers.";
+    }
+
     private void UpdateSetupBanner()
     {
-        bool hasCable = DeviceCatalog.FindMicCable(_catalog.Inputs(), _catalog.Outputs()) != null;
+        var inputs = _catalog.Inputs();
+        var outputs = _catalog.Outputs();
+        bool hasCable = DeviceCatalog.FindMicCable(inputs, outputs) != null;
+        bool hasIncomingCable = DeviceCatalog.FindIncomingCable(inputs, outputs, _settings.Mic.OutputId) != null;
         var notes = new List<string>();
         if (ModelPath == null)
             notes.Add("The AI model (Models\\denoiser_model.onnx) is missing, so audio passes through unprocessed.");
         if (!hasCable)
-        {
             notes.Add("No virtual mic cable found. Install VB-Audio Virtual Cable (vb-audio.com/Cable) for the microphone route.");
+        if (!hasIncomingCable)
+            notes.Add("For incoming audio you need a second cable. Install VB-Cable A+B from the same page, or pick any spare virtual cable as the source.");
+        if (!hasCable || !hasIncomingCable)
             notes.Add("Then click Refresh devices.");
-        }
         SetupBanner.Visibility = notes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SetupText.Text = string.Join("\n", notes);
     }
@@ -84,6 +119,8 @@ public partial class MainWindow : Window
     {
         MicCard.RefreshDevices(MicDefaults);
         MicCard.Subtitle = MicSubtitle();
+        IncomingCard.RefreshDevices(IncomingDefaults);
+        IncomingCard.Subtitle = IncomingSubtitle();
         UpdateSetupBanner();
     }
 
@@ -98,10 +135,12 @@ public partial class MainWindow : Window
     private void CreateTray()
     {
         _trayMic = new Forms.ToolStripMenuItem("Clean microphone", null, (_, _) => MicCard.SetPower(!MicCard.IsActive));
+        _trayIncoming = new Forms.ToolStripMenuItem("Clean incoming audio", null, (_, _) => IncomingCard.SetPower(!IncomingCard.IsActive));
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open NoiseCut", null, (_, _) => ShowFromTray());
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add(_trayMic);
+        menu.Items.Add(_trayIncoming);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Quit", null, (_, _) => Quit());
 
@@ -120,7 +159,11 @@ public partial class MainWindow : Window
     {
         if (_tray == null) return;
         _trayMic!.Checked = MicCard.IsActive;
-        _tray.Text = MicCard.IsActive ? "NoiseCut: cleaning mic" : "NoiseCut: off";
+        _trayIncoming!.Checked = IncomingCard.IsActive;
+        var on = new List<string>();
+        if (MicCard.IsActive) on.Add("mic");
+        if (IncomingCard.IsActive) on.Add("incoming");
+        _tray.Text = on.Count == 0 ? "NoiseCut: off" : $"NoiseCut: cleaning {string.Join(" + ", on)}";
     }
 
     private static Drawing.Icon MakeIcon()
@@ -172,6 +215,7 @@ public partial class MainWindow : Window
         _quitting = true;
         _settings.Save();
         MicCard.Shutdown();
+        IncomingCard.Shutdown();
         if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
         _catalog.Dispose();
         Close();

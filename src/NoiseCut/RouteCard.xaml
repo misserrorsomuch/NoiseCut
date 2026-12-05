@@ -9,7 +9,7 @@
                     <TextBlock x:Name="SubtitleText" Foreground="{StaticResource Muted}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ToggleButton x:Name="Power" Style="{StaticResource PowerToggle}" HorizontalAlignment="Right" VerticalAlignment="Top"
-                              Checked="Power_Changed" Unchecked="Power_Changed"/>
+                              Margin="0,-8,0,0" Checked="Power_Changed" Unchecked="Power_Changed"/>
             </Grid>
 
             <Grid Margin="0,14,0,0">

@@ -63,5 +63,24 @@ public sealed class DeviceCatalog : IDisposable
         return null;
     }
 
+    /// <summary>
+    /// The cable for the incoming route: other apps play into <c>input</c> (a render endpoint) and
+    /// NoiseCut records from <c>output</c> (its capture side). Tries A, then B, then the plain
+    /// cable, skipping the cable whose render side is <paramref name="excludeInputId"/> (the one the
+    /// mic route plays into), so the two routes never share a cable. Needs both sides present.
+    /// </summary>
+    public static (AudioDeviceInfo input, AudioDeviceInfo output)? FindIncomingCable(
+        IEnumerable<AudioDeviceInfo> inputs, IEnumerable<AudioDeviceInfo> outputs, string? excludeInputId)
+    {
+        foreach (var suffix in new[] { "-A", "-B", "" })
+        {
+            var input = FindCable(outputs, suffix, "Input");
+            if (input == null || input.Id == excludeInputId) continue;
+            var output = FindCable(inputs, suffix, "Output");
+            if (output != null) return (input, output);
+        }
+        return null;
+    }
+
     public void Dispose() => _enum.Dispose();
 }
