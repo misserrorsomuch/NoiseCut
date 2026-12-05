@@ -2,13 +2,13 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:NoiseCut"
-        Title="NoiseCut" Width="520" SizeToContent="Height" ResizeMode="CanMinimize"
+        Title="NoiseCut" Width="980" SizeToContent="Height" ResizeMode="CanMinimize"
         Background="{StaticResource Bg}" Foreground="{StaticResource Text}" WindowStartupLocation="CenterScreen">
     <StackPanel Margin="20">
         <Grid>
             <StackPanel>
                 <TextBlock Text="NoiseCut" FontSize="22" FontWeight="Bold"/>
-                <TextBlock Text="AI noise removal for your mic." Foreground="{StaticResource Muted}"/>
+                <TextBlock Text="AI noise removal for your mic and the audio you hear." Foreground="{StaticResource Muted}"/>
             </StackPanel>
             <Button x:Name="RefreshButton" Content="Refresh devices" HorizontalAlignment="Right" VerticalAlignment="Top"
                     Padding="10,4" Click="Refresh_Click"/>
@@ -19,7 +19,15 @@
             <TextBlock x:Name="SetupText" TextWrapping="Wrap" Foreground="{StaticResource Text}"/>
         </Border>
 
-        <local:RouteCard x:Name="MicCard" Margin="0,16,0,0"/>
+        <Grid Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition/>
+            </Grid.ColumnDefinitions>
+            <local:RouteCard x:Name="MicCard"/>
+            <local:RouteCard x:Name="IncomingCard" Grid.Column="2"/>
+        </Grid>
 
         <TextBlock Margin="0,14,0,0" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"
                    Text="Closing this window keeps NoiseCut running in the system tray. Right-click the tray icon to quit."/>

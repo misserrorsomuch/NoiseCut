@@ -16,7 +16,6 @@ public sealed class RouteSettings
 public sealed class AppSettings
 {
     public RouteSettings Mic { get; set; } = new();
-    /// <summary>Incoming-audio route: disabled. Kept only so existing settings.json files keep it; never read.</summary>
     public RouteSettings Incoming { get; set; } = new();
     public bool StartMinimized { get; set; }
 
